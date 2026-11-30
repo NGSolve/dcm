@@ -20,6 +20,8 @@ add_ngsolve_addon(${addon_name}
    src/l2cells.cpp    
    src/intrules.cpp
    src/supersparse.cpp
+   src/consistentmass.cpp
+   src/consistentmass2d.cpp
   )
 
 # for opimization

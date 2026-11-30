@@ -11,6 +11,7 @@
 #include "hdivprimalcells.hpp"
 #include "hdivdualcells.hpp"
 #include "l2cells.hpp"
+#include "consistentmass.hpp"
 
 namespace std {
 template <typename T, size_t S>
@@ -96,6 +97,22 @@ auto h1dualpy =
       return GetIntegrationRulesInnerFacets(order);
   }, py::arg("order"), py::arg("innerfacets")=false);
   
+  m.def("ConsistentMasses", [](shared_ptr<HCurlDualCells> fesE, shared_ptr<HCurlPrimalCells> fesH, bool fixE, bool fixH, double minratio)
+  {
+    LocalHeap lh(200*1000*1000, "consistentmasses");
+    auto [me, wh] = ConsistentMasses (fesE, fesH, fixE, fixH, minratio, lh);
+    return py::make_tuple (me, wh);
+  }, py::arg("fesE"), py::arg("fesH"), py::arg("fixE")=true, py::arg("fixH")=true, py::arg("minratio")=0.5,
+    "mass of fesE and inverse mass of fesH, consistent with the weak curl for constants");
+
+  m.def("ConsistentMasses", [](shared_ptr<HCurlDualCells> fesE, shared_ptr<H1PrimalCells> fesH, double rcond_curved)
+  {
+    LocalHeap lh(100*1000*1000, "consistentmasses2d");
+    auto [w, minv, mass] = ConsistentMasses2D (fesE, fesH, rcond_curved, lh);
+    return py::make_tuple (w, minv, mass);
+  }, py::arg("fesE"), py::arg("fesH"), py::arg("rcond_curved")=1e-2,
+    "2D: inverse mass of fesE, inverse mass and mass of fesH (H1PrimalCells), consistent for polynomial fields up to degree = order");
+
   m.def("GetWebGuiPoints", &GetWebGuiPoints);
 
   m.def("MicroJacobiDet", [](int dim) -> shared_ptr<CoefficientFunction>
