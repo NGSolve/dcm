@@ -113,6 +113,14 @@ auto h1dualpy =
   }, py::arg("fesE"), py::arg("fesH"), py::arg("rcond_curved")=1e-2,
     "2D: inverse mass of fesE, inverse mass and mass of fesH (H1PrimalCells), consistent for polynomial fields up to degree = order");
 
+  m.def("ConsistentMasses", [](shared_ptr<HDivDualCells> fesV, shared_ptr<H1PrimalCells> fesP, bool dense)
+  {
+    LocalHeap lh(200*1000*1000, "consistentmasses3dac");
+    auto [w, minv, mass] = ConsistentMassesAcoustic3D (fesV, fesP, dense, lh);
+    return py::make_tuple (w, minv, mass);
+  }, py::arg("fesV"), py::arg("fesP"), py::arg("dense")=false,
+    "3D acoustics: inverse mass of fesV (HDivDualCells, alt shapes), inverse mass and mass of fesP (H1PrimalCells), consistent for gradient fields up to degree = order");
+
   m.def("GetWebGuiPoints", &GetWebGuiPoints);
 
   m.def("MicroJacobiDet", [](int dim) -> shared_ptr<CoefficientFunction>
