@@ -41,7 +41,7 @@ namespace ngcomp
                              BareSliceMatrix<> baredshape) const override;
     virtual void Interpolate (const ElementTransformation & trafo, 
                               const class CoefficientFunction & func, SliceMatrix<> coefs,
-                              LocalHeap & lh) const override;
+                              LocalHeap & lh, int bonus_intorder = 0) const override;
   };
 
   

@@ -337,7 +337,7 @@ namespace ngcomp
   void H1PrimalCellTrig ::
     Interpolate (const ElementTransformation & trafo, 
         const class CoefficientFunction & func, SliceMatrix<> coefs,
-        LocalHeap & lh) const 
+        LocalHeap & lh, int bonus_intorder) const 
     {
       // auto [pnts, inds, nump] = GetMicroCellPoints<ET_TRIG> (order, true);
 

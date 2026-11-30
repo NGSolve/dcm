@@ -203,7 +203,7 @@ namespace ngcomp
 
     virtual void Interpolate (const ElementTransformation & trafo, 
         const class CoefficientFunction & func, SliceMatrix<> coefs,
-        LocalHeap & lh) const override
+        LocalHeap & lh, int bonus_intorder = 0) const override
     {
       Matrix mat(ndof, ndof);
       Vector rhs(ndof);

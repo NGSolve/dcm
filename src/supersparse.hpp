@@ -54,6 +54,9 @@ namespace ngla {
     AutoVector CreateRowVector () const override;
     AutoVector CreateColVector () const override;
 
+    VecFormat RowFormat () const override { return mat->ColFormat(); }
+    VecFormat ColFormat () const override { return mat->RowFormat(); }
+
     void MultAdd (double s, const BaseVector & x, BaseVector & y) const override;
   };
 }

@@ -78,7 +78,7 @@ namespace ngcomp
   void L2CellTrig ::
   Interpolate (const ElementTransformation & trafo, 
         const class CoefficientFunction & func, SliceMatrix<> coefs,
-        LocalHeap & lh) const 
+        LocalHeap & lh, int bonus_intorder) const 
     {
       throw Exception ("L2CellTrig :: Interpolate not implemented");
       /*

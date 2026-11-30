@@ -364,7 +364,7 @@ namespace ngcomp
 
     virtual void Interpolate (const ElementTransformation & trafo, 
                               const class CoefficientFunction & func, SliceMatrix<> coefs,
-                              LocalHeap & lh) const
+                              LocalHeap & lh, int bonus_intorder = 0) const
     { ; }
   };
 
@@ -728,7 +728,7 @@ namespace ngcomp
 
     virtual void Interpolate (const ElementTransformation & trafo, 
                               const class CoefficientFunction & func, SliceMatrix<> coefs,
-                              LocalHeap & lh) const
+                              LocalHeap & lh, int bonus_intorder = 0) const
     { ; }
   };
 

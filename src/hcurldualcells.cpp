@@ -794,7 +794,7 @@ namespace ngcomp
 
     virtual void Interpolate (const ElementTransformation & trafo, 
         const class CoefficientFunction & func, SliceMatrix<> coefs,
-        LocalHeap & lh) const override
+        LocalHeap & lh, int bonus_intorder = 0) const override
     {
       Matrix mat(ndof, ndof);
       Vector rhs(ndof);
@@ -1567,7 +1567,7 @@ namespace ngcomp
 
     virtual void Interpolate (const ElementTransformation & trafo, 
         const class CoefficientFunction & func, SliceMatrix<> coefs,
-        LocalHeap & lh) const override
+        LocalHeap & lh, int bonus_intorder = 0) const override
     {
       Matrix mat(ndof, ndof);
       Vector rhs(ndof);
@@ -1637,7 +1637,7 @@ namespace ngcomp
 
     virtual void Interpolate (const ElementTransformation & trafo, 
         const class CoefficientFunction & func, SliceMatrix<> coefs,
-        LocalHeap & lh) const override
+        LocalHeap & lh, int bonus_intorder = 0) const override
     {
       auto [pnts, inds, nump] = GetMicroCellPoints<ET_TET> (order, true);
 
@@ -2326,7 +2326,7 @@ namespace ngcomp
 
     virtual void Interpolate (const ElementTransformation & trafo, 
         const class CoefficientFunction & func, SliceMatrix<> coefs,
-        LocalHeap & lh) const override
+        LocalHeap & lh, int bonus_intorder = 0) const override
     {
       auto [pnts, inds, nump] = GetMicroCellPoints<ET_TRIG> (order, true);
       Matrix mat(this->ndof, this->ndof);
@@ -2521,7 +2521,7 @@ namespace ngcomp
 
     virtual void Interpolate (const ElementTransformation & trafo, 
         const class CoefficientFunction & func, SliceMatrix<> coefs,
-        LocalHeap & lh) const override
+        LocalHeap & lh, int bonus_intorder = 0) const override
     {
       auto [pnts, inds, nump] = GetMicroCellPoints<ET_TRIG> (order, true);
       Matrix mat(this->ndof, this->ndof);
