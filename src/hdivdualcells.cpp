@@ -369,12 +369,23 @@ namespace ngcomp
   };
 
 
+  // parity of (sorted face vertices, opposite vertex) as permutation of the local vertices
+  inline bool OddFacePermutation (IVec<4> f)
+  {
+    int p[4] = { f[0], f[1], f[2], 6-f[0]-f[1]-f[2] };
+    int inv = 0;
+    for (int i = 0; i < 4; i++)
+      for (int j = i+1; j < 4; j++)
+        if (p[i] > p[j]) inv++;
+    return inv % 2;
+  }
+
   class HDivDualCellTet : public HDivCellFiniteElement<3>, public VertexOrientedFE<ET_TET>
   {
     const IntegrationRule & IR;
   public:
     HDivDualCellTet (const IntegrationRule & _IR)
-      : HDivCellFiniteElement<3> (4*3*_IR.Size()*_IR.Size()*_IR.Size()-6*_IR.Size()*_IR.Size(), _IR.Size()-1),
+      : HDivCellFiniteElement<3> (4*3*_IR.Size()*_IR.Size()*_IR.Size(), _IR.Size()-1),
       IR(_IR)
     { ; }
     using VertexOrientedFE<ET_TET>::SetVertexNumbers;
@@ -416,7 +427,7 @@ namespace ngcomp
       F2.Col(1) = verts[midvi]-verts[maxlam];
       F2.Col(2) = verts[maxvi]-verts[maxlam];
 
-      Mat<3> trafo = 1./Det(F2*F)*(F2*F);
+      Mat<3> trafo = 1./fabs(Det(F2*F))*(F2*F);
 
       int nd = IR.Size();
 
@@ -476,7 +487,7 @@ namespace ngcomp
               {
                 ind[dirv1] = k;
                 ind[dirv2] = l;
-                assign(kk++, ind, 3-dirv1-dirv2,6-v1-v2-maxlam<maxlam);
+                assign(kk++, ind, 3-dirv1-dirv2, OddFacePermutation(f));
               }
           }
           ii += nd*nd;
@@ -589,7 +600,7 @@ namespace ngcomp
               {
                 ind[dirv1] = k;
                 ind[dirv2] = l;
-                assign(kk++, ind, 3-dirv1-dirv2,6-v1-v2-maxlam<maxlam);
+                assign(kk++, ind, 3-dirv1-dirv2, OddFacePermutation(f));
               }
           }
           ii += nd*nd;
@@ -705,7 +716,7 @@ namespace ngcomp
               {
                 ind[dirv1] = k;
                 ind[dirv2] = l;
-                assign(kk++, ind, 3-dirv1-dirv2,6-v1-v2-maxlam<maxlam);
+                assign(kk++, ind, 3-dirv1-dirv2, OddFacePermutation(f));
               }
           }
           ii += nd*nd;
@@ -795,7 +806,7 @@ namespace ngcomp
       first_cell_dofs.SetSize(ma->GetNE(VOL)+1);
       first_cell_dofs[0] = ndof;
       for (auto i : Range(ma->GetNE(VOL)))
-        first_cell_dofs[i+1] = ndof += 4*3*nd*(nd-1)*(nd-1);
+        first_cell_dofs[i+1] = ndof += 4*3*nd*nd*(nd-1);
     }
     SetNDof(ndof);
     //cout << "HDivDualCells.Update done" << endl;
