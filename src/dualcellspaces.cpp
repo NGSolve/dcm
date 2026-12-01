@@ -23,6 +23,21 @@ ostream & operator<< (ostream & ost, std::array<T,S> a)
 }
 }
 
+namespace ngcomp
+{
+  // partner space of the fixed pairing: same mesh, same order
+  template <typename T>
+  shared_ptr<T> PartnerSpace (shared_ptr<FESpace> fes)
+  {
+    Flags flags;
+    flags.SetFlag ("order", fes->GetOrder());
+    auto partner = make_shared<T> (fes->GetMeshAccess(), flags);
+    partner->Update();
+    partner->FinalizeUpdate();
+    return partner;
+  }
+}
+
 PYBIND11_MODULE(dualcellspaces,m) {
   // import ngsolve such that python base classes are defined
   auto ngs = py::module::import("ngsolve");
@@ -73,7 +88,7 @@ auto h1dualpy =
     .def("GetIntegrationRules", &HDivPrimalCells::GetIntegrationRules, py::arg("fix_lo")=true)
     //.def("ConvertGR2GOperator", &HDivPrimalCells::ConvertGR2GOperator)
     ; 
-  ExportFESpace<HDivDualCells>(m, "HDivDualCells")
+  auto hdivdualpy = ExportFESpace<HDivDualCells>(m, "HDivDualCells")
     .def("GetIntegrationRules", &HDivDualCells::GetIntegrationRules, py::arg("fix_lo")=true)
     ; 
 
@@ -100,26 +115,77 @@ auto h1dualpy =
   m.def("ConsistentMasses", [](shared_ptr<HCurlDualCells> fesE, shared_ptr<HCurlPrimalCells> fesH, bool fixE, bool fixH, double minratio)
   {
     LocalHeap lh(200*1000*1000, "consistentmasses");
-    auto [me, wh] = ConsistentMasses (fesE, fesH, fixE, fixH, minratio, lh);
+    auto [me, wh, mei] = ConsistentMasses (fesE, fesH, fixE, fixH, minratio, lh);
     return py::make_tuple (me, wh);
   }, py::arg("fesE"), py::arg("fesH"), py::arg("fixE")=true, py::arg("fixH")=true, py::arg("minratio")=0.5,
     "mass of fesE and inverse mass of fesH, consistent with the weak curl for constants");
 
-  m.def("ConsistentMasses", [](shared_ptr<HCurlDualCells> fesE, shared_ptr<H1PrimalCells> fesH, double rcond_curved)
+  m.def("ConsistentMasses", [](shared_ptr<HCurlDualCells> fesE, shared_ptr<H1PrimalCells> fesH, double rcond_curved, bool dense)
   {
     LocalHeap lh(100*1000*1000, "consistentmasses2d");
-    auto [w, minv, mass] = ConsistentMasses2D (fesE, fesH, rcond_curved, lh);
+    auto [w, minv, mass, me] = ConsistentMasses2D (fesE, fesH, rcond_curved, dense, lh);
     return py::make_tuple (w, minv, mass);
-  }, py::arg("fesE"), py::arg("fesH"), py::arg("rcond_curved")=1e-2,
+  }, py::arg("fesE"), py::arg("fesH"), py::arg("rcond_curved")=1e-2, py::arg("dense")=false,
     "2D: inverse mass of fesE, inverse mass and mass of fesH (H1PrimalCells), consistent for polynomial fields up to degree = order");
 
   m.def("ConsistentMasses", [](shared_ptr<HDivDualCells> fesV, shared_ptr<H1PrimalCells> fesP, bool dense)
   {
     LocalHeap lh(200*1000*1000, "consistentmasses3dac");
-    auto [w, minv, mass] = ConsistentMassesAcoustic3D (fesV, fesP, dense, lh);
+    auto [w, minv, mass, mv] = ConsistentMassesAcoustic3D (fesV, fesP, dense, lh);
     return py::make_tuple (w, minv, mass);
   }, py::arg("fesV"), py::arg("fesP"), py::arg("dense")=false,
     "3D acoustics: inverse mass of fesV (HDivDualCells, alt shapes), inverse mass and mass of fesP (H1PrimalCells), consistent for gradient fields up to degree = order");
+
+  auto notavail = [] (string what) { throw Exception ("ConsistentMass: " + what + " is not available"); };
+
+  hcurldualpy.def("ConsistentMass", [notavail](shared_ptr<HCurlDualCells> self, bool inverse,
+                                               double rcond_curved, bool dense, bool fixE, bool fixH, double minratio) -> shared_ptr<BaseMatrix>
+  {
+    if (self->GetMeshAccess()->GetDimension() == 2)
+      {
+        LocalHeap lh(100*1000*1000, "consistentmass");
+        auto res = ConsistentMasses2D (self, PartnerSpace<H1PrimalCells>(self), rcond_curved, dense, lh);
+        return inverse ? get<0>(res) : get<3>(res);
+      }
+    LocalHeap lh(200*1000*1000, "consistentmass");
+    auto res = ConsistentMasses (self, PartnerSpace<HCurlPrimalCells>(self), fixE, fixH, minratio, lh);
+    return inverse ? get<2>(res) : get<0>(res);
+  }, py::arg("inverse")=false, py::arg("rcond_curved")=1e-2, py::arg("dense")=false, py::arg("fixE")=true, py::arg("fixH")=true, py::arg("minratio")=0.5,
+    "consistent (inverse) mass; partner space (2D: H1PrimalCells, 3D: HCurlPrimalCells, same order) is created internally");
+
+  hcurlprimalpy.def("ConsistentMass", [notavail](shared_ptr<HCurlPrimalCells> self, bool inverse,
+                                                 bool fixE, bool fixH, double minratio) -> shared_ptr<BaseMatrix>
+  {
+    if (self->GetMeshAccess()->GetDimension() != 3) notavail ("HCurlPrimalCells in 2D");
+    if (!inverse) notavail ("the mass of HCurlPrimalCells (use inverse=True)");
+    LocalHeap lh(200*1000*1000, "consistentmass");
+    return get<1> (ConsistentMasses (PartnerSpace<HCurlDualCells>(self), self, fixE, fixH, minratio, lh));
+  }, py::arg("inverse")=false, py::arg("fixE")=true, py::arg("fixH")=true, py::arg("minratio")=0.5,
+    "3D: consistent inverse mass; partner space HCurlDualCells (same order) is created internally");
+
+  h1primalpy.def("ConsistentMass", [](shared_ptr<H1PrimalCells> self, bool inverse,
+                                      double rcond_curved, bool dense) -> shared_ptr<BaseMatrix>
+  {
+    if (self->GetMeshAccess()->GetDimension() == 2)
+      {
+        LocalHeap lh(100*1000*1000, "consistentmass");
+        auto res = ConsistentMasses2D (PartnerSpace<HCurlDualCells>(self), self, rcond_curved, dense, lh);
+        return inverse ? get<1>(res) : get<2>(res);
+      }
+    LocalHeap lh(200*1000*1000, "consistentmass");
+    auto res = ConsistentMassesAcoustic3D (PartnerSpace<HDivDualCells>(self), self, dense, lh);
+    return inverse ? get<1>(res) : get<2>(res);
+  }, py::arg("inverse")=false, py::arg("rcond_curved")=1e-2, py::arg("dense")=false,
+    "consistent (inverse) mass; partner space (2D: HCurlDualCells, 3D: HDivDualCells, same order) is created internally");
+
+  hdivdualpy.def("ConsistentMass", [notavail](shared_ptr<HDivDualCells> self, bool inverse, bool dense) -> shared_ptr<BaseMatrix>
+  {
+    if (self->GetMeshAccess()->GetDimension() != 3) notavail ("HDivDualCells in 2D");
+    LocalHeap lh(200*1000*1000, "consistentmass");
+    auto res = ConsistentMassesAcoustic3D (self, PartnerSpace<H1PrimalCells>(self), dense, lh);
+    return inverse ? get<0>(res) : get<3>(res);
+  }, py::arg("inverse")=false, py::arg("dense")=false,
+    "3D: consistent inverse mass (alt shapes); partner space H1PrimalCells (same order) is created internally");
 
   m.def("GetWebGuiPoints", &GetWebGuiPoints);
 

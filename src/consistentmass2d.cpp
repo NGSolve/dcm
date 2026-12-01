@@ -49,9 +49,9 @@ namespace ngcomp
     inverse mass of e (lumped blocks + low rank per dual cell), inverse mass and mass of p (block per element),
     consistent with the weak rot for divergence-free polynomial fields up to degree = order
   */
-  tuple<shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>>
+  tuple<shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>>
   ConsistentMasses2D (shared_ptr<HCurlDualCells> fesE, shared_ptr<H1PrimalCells> fesH,
-                      double rcond_curved, LocalHeap & lh)
+                      double rcond_curved, bool dense, LocalHeap & lh)
   {
     static Timer t("ConsistentMasses2D"); RegionTimer reg(t);
     auto ma = fesE->GetMeshAccess();
@@ -103,11 +103,11 @@ namespace ngcomp
     const IntegrationRule & irseg = irs[ET_SEGM];
 
     // nodal interpolants, node positions, dual cell of every dof, lumped masses
-    Matrix<> N(nE, m), h0(nH, m), T(nE, m), hmod(nH, m);
+    Matrix<> N(nE, m), h0(nH, m), T(nE, m);
     Vector<> hone(nH), mh0(nH);
     Array<int> cell(nE);
     Array<Vec<2>> pos(nE);
-    N = 0.0; h0 = 0.0; T = 0.0; hmod = 0.0; hone = 0.0; mh0 = 0.0; cell = -1;
+    N = 0.0; h0 = 0.0; T = 0.0; hone = 0.0; mh0 = 0.0; cell = -1;
     struct NodeBlock { int d0, d1; Mat<2,2> mass; };
     Array<NodeBlock> nodeblocks;
 
@@ -200,8 +200,8 @@ namespace ngcomp
         }
     Table<int> elsH = creatorH.MoveTable();
     auto matM = make_shared<SparseMatrix<double>> (nH, nH, elsH, elsH, false);
-    auto matMinv = make_shared<SparseMatrix<double>> (nH, nH, elsH, elsH, false);
-    matM->AsVector() = 0.0; matMinv->AsVector() = 0.0;
+    auto matMinv = make_shared<ElementBlockMatrix> (nH, Table<int>(elsH));
+    matM->AsVector() = 0.0;
 
     // per element: adjusted interpolants of the top-degree potentials, targets, mass of p
     Facet2ElementTrafo f2el(ET_TRIG);
@@ -254,11 +254,6 @@ namespace ngcomp
                 for (int i = 0; i < ndE; i++)
                   CT(r,i) += sgn * ip.Weight() * InnerProduct (Vec<2>(shapeE.Row(i)), rot);
               }
-            Vector<> q1(m+1); Matrix<> pv(m, 2);
-            q1(0) = 1;
-            for (int k = 0; k < m; k++) { q1(k+1) = qval(k, x); pv.Row(k) = pval(k, x); }
-            GF += w * pv * Trans(pv);
-            GP += w * q1 * Trans(q1);
           }
         for (int f = 0; f < 3; f++)
           {
@@ -292,7 +287,19 @@ namespace ngcomp
         Matrix<> A = center(x0);
         for (int k = 0; k < m; k++) A.Col(k) *= IPow(1/hT, ms[k][0]+ms[k][1]-1);
         Matrix<> NT = Rows(N, dE) * A, hc = Rows(h0, dH) * A, faceA = face * A;
-        Matrix<> G = Trans(A) * GF * A;
+        // Gram matrices directly in scaled element coordinates (transforming global ones loses (diam/hT)^(2deg))
+        for (auto & ip : irvol)
+          {
+            MappedIntegrationPoint<2,2> mip(ip, trafo);
+            double w = ip.Weight() * fabs(mip.GetJacobiDet());
+            Vec<2> y = (1/hT) * (mip.GetPoint() - xm - x0);
+            Vector<> q1(m+1); Matrix<> pv(m, 2);
+            q1(0) = 1;
+            for (int k = 0; k < m; k++) { q1(k+1) = qval(k, y); pv.Row(k) = pval(k, y); }
+            GF += w * pv * Trans(pv);
+            GP += w * q1 * Trans(q1);
+          }
+        Matrix<> G = GF;
 
         Array<Matrix<>> P(3), S0(3);
         for (int v = 0; v < 3; v++)
@@ -354,24 +361,23 @@ namespace ngcomp
 
         Matrix<> Ai = A; CalcInverse (Ai);
         Matrix<> hadj = hc + delta;
-        Matrix<> hm = hadj * Ai;
-        for (int r = 0; r < nh; r++) hmod.Row(dH[r]) = hm.Row(r);
         Matrix<> Tel = (Trans(CT) * hadj - faceA) * Ai;
         for (int i = 0; i < ndE; i++) T.Row(dE[i]) += Tel.Row(i);
 
         // mass of p: exact on the (adjusted) interpolants of the polynomials, lumped on the rest
-        Matrix<> Ac(m+1, m+1); Ac = 0.0;
-        Ac(0,0) = 1;
-        Matrix<> Ac0 = center(x0);
-        for (int i = 0; i < m; i++) for (int j = 0; j < m; j++) Ac(i+1, j+1) = Ac0(i,j);
-        for (int k = 0; k < m; k++) Ac(0, k+1) = IPow(-x0(0), ms[k][0]) * IPow(-x0(1), ms[k][1]);
-        Matrix<> NH(nh, m+1);
+        // interpolants of ((x-x0)/hT)^ms: hadj holds them without their constant and scaled by hT^(1-|ms|)
+        Matrix<> nmat(nh, m+1);
         for (int r = 0; r < nh; r++)
           {
-            NH(r,0) = hone(dH[r]);
-            for (int k = 0; k < m; k++) NH(r,k+1) = hm(r,k);
+            nmat(r,0) = hone(dH[r]);
+            for (int k = 0; k < m; k++)
+              {
+                int s = ms[k][0]+ms[k][1];
+                double c = IPow(-x0(0), ms[k][0]) * IPow(-x0(1), ms[k][1]);
+                nmat(r,k+1) = hadj(r,k)/hT + c * hone(dH[r]) / IPow(hT, s);
+              }
           }
-        Matrix<> nmat = NH * Ac, gr = Trans(Ac) * GP * Ac, Q;
+        Matrix<> gr = GP, Q;
         Vector<> glam;
         SymEigCols (gr, glam, Q);
         for (int k = 0; k <= m; k++) Q.Col(k) *= 1/sqrt(glam(k));
@@ -385,21 +391,61 @@ namespace ngcomp
         Matrix<> MT = Trans(Amass) * Amass + Trans(Pc) * M0 * Pc;
         Matrix<> MTinv = MT; CalcInverse (MTinv);
         matM->AddElementMatrix (dH, dH, MT);
-        matMinv->AddElementMatrix (dH, dH, MTinv);
+        matMinv->Block(elnr) = MTinv;
       }
 
-    // inverse mass of e: secant update of the lumped inverse on every dual cell, W t = n
-    auto matW = make_shared<SparseMatrix<double>> (nE, nE, cells, cells, false);
-    matW->AsVector() = 0.0;
-    for (size_t v = 0; v < nv; v++)
+    // inverse mass of e: secant update of the lumped inverse on every dual cell, W t = n,
+    // stored as lumped node-block inverse + U K U^T per dual cell (K of minimal rank)
+    // lumped blocks = connected components of the node pairs
+    Array<int> parent(nE);
+    for (size_t i = 0; i < nE; i++) parent[i] = i;
+    auto find = [&] (int i) { while (parent[i] != i) i = parent[i] = parent[parent[i]]; return i; };
+    for (auto & nb : nodeblocks)
+      {
+        int a = find(nb.d0), b = find(nb.d1);
+        if (a != b) parent[a] = b;
+      }
+    Array<int> compnr(nE); compnr = -1;
+    int ncomp = 0;
+    for (size_t i = 0; i < nE; i++)
+      if (cell[i] >= 0 && compnr[find(i)] < 0) compnr[find(i)] = ncomp++;
+    TableCreator<int> creatorN(ncomp);
+    for ( ; !creatorN.Done(); creatorN++)
+      for (size_t i = 0; i < nE; i++)
+        if (cell[i] >= 0) creatorN.Add (compnr[find(i)], i);
+    Table<int> comps = creatorN.MoveTable();
+    auto matW0 = make_shared<SparseMatrix<double>> (nE, nE, comps, comps, false);
+    auto matM0 = make_shared<SparseMatrix<double>> (nE, nE, comps, comps, false);
+    matM0->AsVector() = 0.0;
+    matW0->AsVector() = 0.0;
+    for (int c = 0; c < ncomp; c++)
+      {
+        FlatArray<int> cd = comps[c];
+        auto & mc = m0cell[cell[cd[0]]];
+        Matrix<> b(cd.Size(), cd.Size());
+        for (int i = 0; i < cd.Size(); i++)
+          for (int j = 0; j < cd.Size(); j++) b(i,j) = mc(loc[cd[i]], loc[cd[j]]);
+        matM0->AddElementMatrix (cd, cd, b);
+        CalcInverse (b);
+        matW0->AddElementMatrix (cd, cd, b);
+      }
+
+    Array<Matrix<>> umat(nv), kmat(nv), umatM(nv), kmatM(nv), wfull(dense ? nv : 0);
+    ParallelFor (nv, [&] (size_t v)
       {
         FlatArray<int> J = cells[v];
         int nc = J.Size();
-        if (nc == 0) continue;
-        Vec<2> xc = 0.0;
-        for (int j : J) xc += pos[j];
+        if (nc == 0) return;
+        Vec<2> xc = 0.0, pmin = pos[J[0]], pmax = pos[J[0]];
+        for (int j : J)
+          {
+            xc += pos[j];
+            for (int i = 0; i < 2; i++) { pmin(i) = min(pmin(i), pos[j](i)); pmax(i) = max(pmax(i), pos[j](i)); }
+          }
         xc *= 1.0/nc;
+        double hD = sqrt((pmax(0)-pmin(0))*(pmax(1)-pmin(1)) + 1e-300);
         Matrix<> A = center(xc);
+        for (int k = 0; k < m; k++) A.Col(k) *= IPow(1/hD, ms[k][0]+ms[k][1]-1);
         Matrix<> n = Rows(N, J) * A, tt = Rows(T, J) * A;
         Matrix<> w0 = m0cell[v]; CalcInverse (w0);
         Matrix<> S = Trans(n) * tt, ntn = Trans(n) * n;
@@ -411,11 +457,76 @@ namespace ngcomp
         CalcInverse (Ssym);
         Matrix<> u = w0 * tt, ttu = Trans(tt) * u;
         CalcInverse (ttu);
-        Matrix<> W = w0 + n * Ssym * Trans(n) - u * ttu * Trans(u);
-        matW->AddElementMatrix (J, J, W);
+        // W - w0 = n S^-1 n^T - u (t^T u)^-1 u^T. The lumped inverse is consistent for the fields below
+        // the top degree (w0 t_c = n_c), so their parts cancel; the rest are Schur complements on the top fields
+        int nr = nf, ncs = m - nf;
+        Array<int> ic, ir;
+        for (int k = 0; k < m; k++)
+          (ms[k][0]+ms[k][1] == deg+1 ? ir : ic).Append(k);
+        Matrix<> Sfull = Ssym; CalcInverse (Sfull);         // Ssym holds S^-1
+        Matrix<> Tfull = ttu; CalcInverse (Tfull);          // ttu holds (t^T u)^-1
+        auto reduce = [&] (const Matrix<> & X, const Matrix<> & M, Matrix<> & Xr, Matrix<> & Sr)
+        {
+          Matrix<> Mcc(ncs, ncs), Mcr(ncs, nr), Mrr(nr, nr), Xc(nc, ncs);
+          Xr.SetSize(nc, nr);
+          for (int a = 0; a < ncs; a++)
+            {
+              Xc.Col(a) = X.Col(ic[a]);
+              for (int b = 0; b < ncs; b++) Mcc(a,b) = M(ic[a], ic[b]);
+              for (int b = 0; b < nr; b++) Mcr(a,b) = M(ic[a], ir[b]);
+            }
+          for (int a = 0; a < nr; a++)
+            {
+              Xr.Col(a) = X.Col(ir[a]);
+              for (int b = 0; b < nr; b++) Mrr(a,b) = M(ir[a], ir[b]);
+            }
+          if (ncs) CalcInverse (Mcc);
+          Matrix<> P = Mcc * Mcr;
+          Xr -= Xc * P;
+          Sr = Mrr - Trans(Mcr) * P;
+          CalcInverse (Sr);
+        };
+        Matrix<> nt, Si, ut, Ti;
+        reduce (n, Sfull, nt, Si);
+        reduce (u, Tfull, ut, Ti);
+        umat[v].SetSize (nc, 2*nr); kmat[v].SetSize (2*nr, 2*nr);
+        kmat[v] = 0.0;
+        for (int i = 0; i < nc; i++)
+          for (int k = 0; k < nr; k++) { umat[v](i,k) = nt(i,k); umat[v](i,nr+k) = ut(i,k); }
+        for (int i = 0; i < nr; i++)
+          for (int k = 0; k < nr; k++) { kmat[v](i,k) = Si(i,k); kmat[v](nr+i,nr+k) = -Ti(i,k); }
+        // mass by Woodbury: (W0 + U K U^T)^-1 = M0 - M0 U (K^-1 + U^T M0 U)^-1 U^T M0
+        Matrix<> m0u = m0cell[v] * umat[v], core = kmat[v];
+        CalcInverse (core);
+        core += Trans(umat[v]) * m0u;
+        CalcInverse (core);
+        umatM[v] = std::move(m0u);
+        kmatM[v] = -core;
+        if (dense)
+          wfull[v] = w0 + n * Ssym * Trans(n) - u * ttu * Trans(u);
+      });
+
+    if (dense)
+      {
+        auto matW = make_shared<SparseMatrix<double>> (nE, nE, cells, cells, false);
+        auto matME = make_shared<SparseMatrix<double>> (nE, nE, cells, cells, false);
+        matW->AsVector() = 0.0; matME->AsVector() = 0.0;
+        for (size_t v = 0; v < nv; v++)
+          {
+            FlatArray<int> J = cells[v];
+            if (J.Size() == 0) continue;
+            matW->AddElementMatrix (J, J, wfull[v]);
+            Matrix<> me = wfull[v];
+            CalcInverse (me);
+            matME->AddElementMatrix (J, J, me);
+          }
+        return { matW, matMinv, matM, matME };
       }
 
-    return { matW, matMinv, matM };
+    Table<int> cells2(cells);
+    shared_ptr<BaseMatrix> mop = make_shared<LowRankCellMatrix> (matM0, std::move(cells2), std::move(umatM), std::move(kmatM));
+    shared_ptr<BaseMatrix> wop = make_shared<LowRankCellMatrix> (matW0, std::move(cells), std::move(umat), std::move(kmat));
+    return { wop, matMinv, matM, mop };
   }
 
 }

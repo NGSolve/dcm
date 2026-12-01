@@ -259,7 +259,7 @@ namespace ngcomp
 
 
 
-  tuple<shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>>
+  tuple<shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>>
   ConsistentMasses (shared_ptr<HCurlDualCells> fesE, shared_ptr<HCurlPrimalCells> fesH,
                     bool fixE, bool fixH, double minratio, LocalHeap & lh)
   {
@@ -274,7 +274,8 @@ namespace ngcomp
 
     shared_ptr<BaseMatrix> massE = fesE->GetMassOperator (nullptr, nullptr, lh);
     shared_ptr<BaseMatrix> invH = fesH->GetMassOperator (nullptr, nullptr, lh)->InverseMatrix();
-    if (!fixE && !fixH) return { massE, invH };
+    shared_ptr<BaseMatrix> invE;
+    if (!fixE && !fixH) return { massE, invH, massE->InverseMatrix() };
 
     Array<short> classnr(ne);
     ma->IterateElements
@@ -467,11 +468,13 @@ namespace ngcomp
 
         tsp.Start();
         auto spmat = SparseMatrix<double>::CreateFromCOO (rowind, colind, values, fesE->GetNDof(), fesE->GetNDof());
+        invE = BlockDiagonalInverse (*spmat);
         massE = make_shared<MySuperSparseMatrix> (std::move(*spmat));
         tsp.Stop();
       }
 
-    return { massE, invH };
+    if (!invE) invE = massE->InverseMatrix();
+    return { massE, invH, invE };
   }
 
 }
