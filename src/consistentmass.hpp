@@ -168,6 +168,12 @@ namespace ngcomp
   tuple<shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>>
   ConsistentMassesAcoustic3D (shared_ptr<HDivDualCells> fesV, shared_ptr<H1PrimalCells> fesP,
                               bool dense, LocalHeap & lh);
+
+  // 3D Maxwell, order 1: (E mass, E inverse, H inverse, H mass), cell-wise low rank on the lumped operators;
+  // E: dual-cell symmetry/Gram conditions, H: element-wise secant (DFP) update; both via LSQR
+  tuple<shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>>
+  ConsistentMassesMaxwell3DRD (shared_ptr<HCurlDualCells> fesE, shared_ptr<HCurlPrimalCells> fesH,
+                               int iters, double tol, LocalHeap & lh);
 }
 
 #endif
