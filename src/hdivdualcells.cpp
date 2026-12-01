@@ -812,6 +812,109 @@ namespace ngcomp
   };
 
 
+  // normal trace on the domain boundary: reference flux of the volume element
+  // through its facet {0,..,D-1}, the opposite vertex is a dummy
+  template <int D, typename VOLFE>
+  class HDivDualCellBoundary : public HDivNormalFiniteElement<D-1>
+  {
+    const IntegrationRule & IR;
+    int vnums[D];
+    int facet;
+    using HDivNormalFiniteElement<D-1>::ndof;
+  public:
+    template <typename TA>
+    HDivDualCellBoundary (const IntegrationRule & _IR, const TA & avnums)
+      // piecewise on sub-facets: report 2k+1, so that standard rules put enough points on each
+      : HDivNormalFiniteElement<D-1> (D==2 ? 2*_IR.Size() : 3*sqr(_IR.Size()), 2*_IR.Size()-1), IR(_IR)
+    {
+      for (int i = 0; i < D; i++) vnums[i] = avnums[i];
+      facet = -1;
+      if constexpr (D == 2)
+        {
+          auto edges = ElementTopology::GetEdges(ET_TRIG);
+          for (int i = 0; i < 3; i++)
+            if (edges[i][0] != 2 && edges[i][1] != 2) facet = i;
+        }
+      else
+        {
+          auto faces = ElementTopology::GetFaces(ET_TET);
+          for (int i = 0; i < 4; i++)
+            if (faces[i][0] != 3 && faces[i][1] != 3 && faces[i][2] != 3) facet = i;
+        }
+    }
+    ELEMENT_TYPE ElementType() const override { return D==2 ? ET_SEGM : ET_TRIG; }
+
+    void CalcShape (const IntegrationPoint & ip, FlatVector<> shape) const override
+    {
+      VOLFE vol(IR);
+      IVec<D+1> vvnums;
+      for (int i = 0; i < D; i++) vvnums[i] = vnums[i];
+      vvnums[D] = -1;
+      vol.SetVertexNumbers (vvnums);
+
+      int nvol = vol.GetNDof();
+      ArrayMem<double,1024> mem(D*nvol);
+      FlatMatrix<> vshape(nvol, D, mem.Data());
+      IntegrationPoint vip = (D==2) ? IntegrationPoint(ip(0), 1-ip(0), 0)
+                                    : IntegrationPoint(ip(0), ip(1), 1-ip(0)-ip(1));
+      vol.CalcShape (vip, vshape);
+      // reference facet normal times reference facet measure: (1,1) resp. (1,1,1)
+      for (int k = 0; k < ndof; k++)
+        {
+          double sum = 0;
+          for (int j = 0; j < D; j++) sum += vshape(facet*ndof+k, j);
+          shape(k) = sum;
+        }
+    }
+
+    // collocation at the facet nodes of the volume sub-cells, as in InterpolateDualCellsHDiv
+    void Interpolate (const ElementTransformation & trafo,
+                      const class CoefficientFunction & func, SliceMatrix<> coefs,
+                      LocalHeap & lh, int bonus_intorder = 0) const override
+    {
+      HeapReset hr(lh);
+      int nd = IR.Size();
+      FlatVector<> shape(ndof, lh);
+      coefs = 0.0;
+      int npts = 1;
+      for (int k = 0; k < D; k++) npts *= nd;
+
+      for (int v = 0; v < D; v++)
+        for (int ip = 0; ip < npts; ip++)
+          {
+            Vec<D> xi;
+            for (int k = 0, rest = ip; k < D; k++, rest /= nd)
+              xi(k) = IR[rest % nd](0);
+            Vec<D> x;
+            if constexpr (D == 2) x = MapQuad2Trig(xi);
+            else x = MapHex2Tet(xi);
+            Vec<D+1> lam;
+            lam(D) = 1;
+            for (int k = 0; k < D; k++) { lam(k) = x(k); lam(D) -= x(k); }
+            Vec<D+1> lamv;
+            for (int k = 0; k <= D; k++)
+              lamv((v+k+1) % (D+1)) = lam(k);
+            if (fabs(lamv(D)) > 1e-12) continue;   // not on the facet
+
+            IntegrationPoint bip(lamv(0), D==3 ? lamv(1) : 0.0, 0, 0);
+            MappedIntegrationPoint<D-1,D> mip(bip, trafo);
+            CalcShape (bip, shape);
+            int active = -1;
+            double maxs = 0;
+            for (int j = 0; j < ndof; j++) maxs = max(maxs, fabs(shape(j)));
+            for (int j = 0; j < ndof; j++)
+              if (fabs(shape(j)) > 1e-8*maxs)
+                {
+                  if (active != -1) throw Exception("HDivDualCells boundary: basis not nodal");
+                  active = j;
+                }
+            Vec<D> fi;
+            func.Evaluate (mip, fi);
+            coefs(active, 0) = InnerProduct(fi, mip.GetNV()) * mip.GetJacobiDet() / shape(active);
+          }
+    }
+  };
+
 
 
   HDivDualCells::
@@ -822,12 +925,14 @@ namespace ngcomp
     if (ma->GetDimension()==2)
       {
         evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdHDiv<2>>>();
+        evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdVecHDivBoundary<2>>>();
         flux_evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpDivHDiv<2>>>();
         additional_evaluators.Set ("altshape", make_shared<T_DifferentialOperator<DiffOpAltShapeHDiv<2>>> ());
       }
     else
       {
         evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpIdHDiv<3>>>();
+        evaluator[BND] = make_shared<T_DifferentialOperator<DiffOpIdVecHDivBoundary<3>>>();
         flux_evaluator[VOL] = make_shared<T_DifferentialOperator<DiffOpDivHDiv<3>>>();
         additional_evaluators.Set ("altshape", make_shared<T_DifferentialOperator<DiffOpAltShapeHDiv<3>>> ());
       }
@@ -908,6 +1013,18 @@ namespace ngcomp
   GetFE (ElementId ei, Allocator & alloc) const
   {
     auto ngel = ma->GetElement (ei);
+    if (ei.VB() == BND)
+      switch (ngel.GetType())
+        {
+        case ET_SEGM:
+          return *new (alloc) HDivDualCellBoundary<2,HDivDualCellTrig>(IR, ngel.vertices);
+        case ET_TRIG:
+          return *new (alloc) HDivDualCellBoundary<3,HDivDualCellTet>(IR, ngel.vertices);
+        default:
+          throw Exception("HDivDualCells: boundary element not implemented");
+        }
+    if (ei.VB() != VOL)
+      throw Exception("HDivDualCells: only VOL and BND elements");
     switch (ngel.GetType())
       {
       case ET_TET:
