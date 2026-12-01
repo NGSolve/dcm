@@ -13,6 +13,74 @@ namespace ngcomp
   typedef decltype (ConstantElementByElementMatrix (5,5,Matrix<>(),
                                                   declval<Table<int>>(), declval<Table<int>>())) T_ConstEBE;
   
+  // collocation at the Gauss-Radau nodes of each vertex sub-cell (basis is nodal there)
+  template <int DIM>
+  void InterpolateDualCellsHDiv (const HDivFiniteElement<DIM> & fel, const IntegrationRule & IR,
+                                 const ElementTransformation & trafo, const CoefficientFunction & func,
+                                 SliceMatrix<> coefs, LocalHeap & lh)
+  {
+    HeapReset hr(lh);
+    int ndof = fel.GetNDof();
+    int nd = IR.Size();
+    FlatMatrix<> shape(ndof, DIM, lh);
+    coefs = 0.0;
+
+    int npts = 1;
+    for (int k = 0; k < DIM; k++) npts *= nd;
+
+    for (int v = 0; v <= DIM; v++)
+      for (int ip = 0; ip < npts; ip++)
+        {
+          Vec<DIM> xi;
+          for (int k = 0, rest = ip; k < DIM; k++, rest /= nd)
+            xi(k) = IR[rest % nd](0);
+
+          Vec<DIM+1> lam;
+          if constexpr (DIM == 2)
+            {
+              Vec<2> x = MapQuad2Trig(xi);
+              lam(0) = x(0); lam(1) = x(1);
+            }
+          else
+            {
+              Vec<3> x = MapHex2Tet(xi);
+              lam(0) = x(0); lam(1) = x(1); lam(2) = x(2);
+            }
+          lam(DIM) = 1;
+          for (int k = 0; k < DIM; k++) lam(DIM) -= lam(k);
+          // rotate so that vertex v carries the largest barycentric coordinate
+          Vec<DIM+1> lamv;
+          for (int k = 0; k <= DIM; k++)
+            lamv((v+k+1) % (DIM+1)) = lam(k);
+
+          IntegrationPoint ipt(lamv(0), lamv(1), DIM==3 ? lamv(2) : 0.0, 0);
+          MappedIntegrationPoint<DIM,DIM> mip(ipt, trafo);
+          fel.CalcShape (ipt, shape);
+
+          int active[DIM];
+          int cnt = 0;
+          double maxs = 0;
+          for (int j = 0; j < ndof; j++)
+            maxs = max(maxs, L2Norm(shape.Row(j)));
+          for (int j = 0; j < ndof; j++)
+            if (L2Norm(shape.Row(j)) > 1e-8*maxs)
+              {
+                if (cnt == DIM) throw Exception("HDivDualCells::Interpolate: basis not nodal");
+                active[cnt++] = j;
+              }
+          if (cnt != DIM) throw Exception("HDivDualCells::Interpolate: basis not nodal");
+
+          Mat<DIM,DIM> mat;
+          for (int k = 0; k < DIM; k++)
+            mat.Col(k) = (1.0/mip.GetJacobiDet()) * mip.GetJacobian() * shape.Row(active[k]);
+          Vec<DIM> fi;
+          func.Evaluate (mip, fi);
+          Vec<DIM> c = Inv(mat) * fi;
+          for (int k = 0; k < DIM; k++)
+            coefs(active[k], 0) = c(k);
+        }
+  }
+
   class HDivDualCellTrig : public HDivCellFiniteElement<2>, public VertexOrientedFE<ET_TRIG>
   {
     const IntegrationRule & IR;
@@ -364,8 +432,8 @@ namespace ngcomp
 
     virtual void Interpolate (const ElementTransformation & trafo, 
                               const class CoefficientFunction & func, SliceMatrix<> coefs,
-                              LocalHeap & lh, int bonus_intorder = 0) const
-    { ; }
+                              LocalHeap & lh, int bonus_intorder = 0) const override
+    { InterpolateDualCellsHDiv<2> (*this, IR, trafo, func, coefs, lh); }
   };
 
 
@@ -739,8 +807,8 @@ namespace ngcomp
 
     virtual void Interpolate (const ElementTransformation & trafo, 
                               const class CoefficientFunction & func, SliceMatrix<> coefs,
-                              LocalHeap & lh, int bonus_intorder = 0) const
-    { ; }
+                              LocalHeap & lh, int bonus_intorder = 0) const override
+    { InterpolateDualCellsHDiv<3> (*this, IR, trafo, func, coefs, lh); }
   };
 
 
