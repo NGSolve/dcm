@@ -24,6 +24,7 @@ add_ngsolve_addon(${addon_name}
    src/consistentmass2d.cpp
    src/consistentmass3dac.cpp
    src/consistentmass3drd.cpp
+   src/consistentmass3dh.cpp
   )
 
 # for opimization

@@ -136,21 +136,30 @@ auto h1dualpy =
   }, py::arg("fesV"), py::arg("fesP"), py::arg("dense")=false,
     "3D acoustics: inverse mass of fesV (HDivDualCells, alt shapes), inverse mass and mass of fesP (H1PrimalCells), consistent for gradient fields up to degree = order");
 
-  m.def("ConsistentMassesRD", [](shared_ptr<HCurlDualCells> fesE, shared_ptr<HCurlPrimalCells> fesH, int iters, double tol)
+  m.def("ConsistentMassesRD", [](shared_ptr<HCurlDualCells> fesE, shared_ptr<HCurlPrimalCells> fesH, int iters, double tol, bool matfree)
   {
     LocalHeap lh(200*1000*1000, "consistentmassesrd");
-    auto [me, mei, wh, mh] = ConsistentMassesMaxwell3DRD (fesE, fesH, iters, tol, lh);
+    auto [me, mei, wh, mh] = ConsistentMassesMaxwell3DRD (fesE, fesH, iters, tol, lh, matfree);
     return py::make_tuple (me, mei, wh, mh);
-  }, py::arg("fesE"), py::arg("fesH"), py::arg("iters")=4000, py::arg("tol")=1e-8,
-    "3D, order 1: (mass of fesE, inverse mass of fesE, inverse mass of fesH, mass of fesH), dual-cell conditions + low rank");
+  }, py::arg("fesE"), py::arg("fesH"), py::arg("iters")=4000, py::arg("tol")=1e-8, py::arg("matfree")=true,
+    "3D, order 1: (mass of fesE, inverse mass of fesE, inverse mass of fesH, mass of fesH), dual-cell conditions + low rank; "
+    "matfree: the inverses evaluate the nodal interpolants of the fields from the element geometry instead of storing them");
 
   auto notavail = [] (string what) { throw Exception ("ConsistentMass: " + what + " is not available"); };
 
   hcurldualpy.def("ConsistentMass", [notavail](shared_ptr<HCurlDualCells> self, bool inverse,
                                                double rcond_curved, bool dense, bool fixE, bool fixH, double minratio,
-                                               string method, int iters, double tol) -> shared_ptr<BaseMatrix>
+                                               string method, int iters, double tol, int deg, string bnd) -> shared_ptr<BaseMatrix>
   {
-    if (method != "nodeblock" && method != "rd") throw Exception ("ConsistentMass: unknown method " + method);
+    if (method != "nodeblock" && method != "rd" && method != "hsecant") throw Exception ("ConsistentMass: unknown method " + method);
+    if (bnd != "nat" && bnd != "lumped") throw Exception ("ConsistentMass: unknown bnd " + bnd);
+    if (method == "hsecant")
+      {
+        if (self->GetMeshAccess()->GetDimension() != 3) notavail ("method 'hsecant' in 2D");
+        LocalHeap lh(1000*1000*1000, "consistentmass");
+        auto res = ConsistentEMassSecant (PartnerSpace<HCurlPrimalCells>(self), self, deg, bnd == "nat", lh);
+        return inverse ? get<0>(res) : get<1>(res);
+      }
     if (self->GetMeshAccess()->GetDimension() == 2)
       {
         if (method == "rd") notavail ("method 'rd' in 2D");
@@ -167,17 +176,23 @@ auto h1dualpy =
     auto res = ConsistentMasses (self, PartnerSpace<HCurlPrimalCells>(self), fixE, fixH, minratio, lh);
     return inverse ? get<2>(res) : get<0>(res);
   }, py::arg("inverse")=false, py::arg("rcond_curved")=1e-2, py::arg("dense")=false, py::arg("fixE")=true, py::arg("fixH")=true, py::arg("minratio")=0.5,
-    py::arg("method")="nodeblock", py::arg("iters")=4000, py::arg("tol")=1e-8,
+    py::arg("method")="nodeblock", py::arg("iters")=4000, py::arg("tol")=1e-8, py::arg("deg")=-1, py::arg("bnd")="nat",
     "consistent (inverse) mass; partner space (2D: H1PrimalCells, 3D: HCurlPrimalCells, same order) is created internally; "
-    "3D method: 'nodeblock' (default) or 'rd' (order 1, dual-cell conditions + low rank, LSQR with iters/tol)");
+    "3D method: 'nodeblock' (default), 'rd' (order 1, dual-cell conditions + low rank, LSQR with iters/tol) "
+    "or 'hsecant' (dual-cell secant update with div-free fields up to degree deg, -1: 1, max 2; bnd='nat': boundary cells use fields with p.n=0 on the boundary planes, 'lumped': boundary cells stay lumped)");
 
   hcurlprimalpy.def("ConsistentMass", [notavail](shared_ptr<HCurlPrimalCells> self, bool inverse,
                                                  bool fixE, bool fixH, double minratio,
-                                                 string method, int iters, double tol) -> shared_ptr<BaseMatrix>
+                                                 string method, int iters, double tol, int deg) -> shared_ptr<BaseMatrix>
   {
-    if (method != "nodeblock" && method != "rd") throw Exception ("ConsistentMass: unknown method " + method);
+    if (method != "nodeblock" && method != "rd" && method != "hsecant") throw Exception ("ConsistentMass: unknown method " + method);
     if (self->GetMeshAccess()->GetDimension() != 3) notavail ("HCurlPrimalCells in 2D");
     LocalHeap lh(200*1000*1000, "consistentmass");
+    if (method == "hsecant")
+      {
+        auto res = ConsistentHMassSecant (self, PartnerSpace<HCurlDualCells>(self), deg, lh);
+        return inverse ? get<0>(res) : get<1>(res);
+      }
     if (method == "rd")
       {
         auto res = ConsistentMassesMaxwell3DRD (PartnerSpace<HCurlDualCells>(self), self, iters, tol, lh);
@@ -186,9 +201,10 @@ auto h1dualpy =
     if (!inverse) notavail ("the mass of HCurlPrimalCells (use inverse=True, or method='rd')");
     return get<1> (ConsistentMasses (PartnerSpace<HCurlDualCells>(self), self, fixE, fixH, minratio, lh));
   }, py::arg("inverse")=false, py::arg("fixE")=true, py::arg("fixH")=true, py::arg("minratio")=0.5,
-    py::arg("method")="nodeblock", py::arg("iters")=4000, py::arg("tol")=1e-8,
+    py::arg("method")="nodeblock", py::arg("iters")=4000, py::arg("tol")=1e-8, py::arg("deg")=-1,
     "3D: consistent (inverse) mass; partner space HCurlDualCells (same order) is created internally; "
-    "method 'rd' (order 1) also provides the mass");
+    "method 'rd' (order 1) also provides the mass; method 'hsecant': tet-wise secant update, "
+    "div-free fields up to degree deg (-1: order, max 2)");
 
   h1primalpy.def("ConsistentMass", [](shared_ptr<H1PrimalCells> self, bool inverse,
                                       double rcond_curved, bool dense) -> shared_ptr<BaseMatrix>

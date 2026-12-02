@@ -173,7 +173,19 @@ namespace ngcomp
   // E: dual-cell symmetry/Gram conditions, H: element-wise secant (DFP) update; both via LSQR
   tuple<shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>>
   ConsistentMassesMaxwell3DRD (shared_ptr<HCurlDualCells> fesE, shared_ptr<HCurlPrimalCells> fesH,
-                               int iters, double tol, LocalHeap & lh);
+                               int iters, double tol, LocalHeap & lh, bool matfree = true);
+
+  // 3D Maxwell, order >= deg: (H inverse, H mass), tet-wise secant update on the lumped H inverse
+  // for all div-free polynomial fields up to degree deg (<= 2)
+  tuple<shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>>
+  ConsistentHMassSecant (shared_ptr<HCurlPrimalCells> fesH, shared_ptr<HCurlDualCells> fesE,
+                         int deg, LocalHeap & lh);
+
+  // same for the E side: (E inverse, E mass), one low-rank update per dual cell (deg <= 2);
+  // nat: boundary cells use the fields with p.n = 0 on the boundary planes, else they stay lumped
+  tuple<shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>>
+  ConsistentEMassSecant (shared_ptr<HCurlPrimalCells> fesH, shared_ptr<HCurlDualCells> fesE,
+                         int deg, bool nat, LocalHeap & lh);
 }
 
 #endif

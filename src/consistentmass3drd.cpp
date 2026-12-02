@@ -400,13 +400,151 @@ namespace ngcomp
         }
     }
 
+    // per tet: J (row-major) and x0 of the affine map; per class and local dof: nodal direction tau and reference position xi
+    struct AffData
+    {
+      int nd = 0;
+      Array<double> aff;
+      Array<short> cls;
+      Array<double> ref;
+    };
+
+    // nodal interpolants of the 11 fields (constants, d.(L_k (x-xc))) at dof `code` = tet<<8 | local
+    inline void NodalFields (const AffData & g, int code, const Vec<3> & xc, double * F)
+    {
+      int t = code >> 8, l = code & 255;
+      const double * A = &g.aff[12*t];
+      const double * r = &g.ref[(size_t(g.cls[t])*g.nd + l)*6];
+      double d[3], z[3];
+      for (int i = 0; i < 3; i++)
+        {
+          d[i] = A[3*i]*r[0] + A[3*i+1]*r[1] + A[3*i+2]*r[2];
+          z[i] = A[9+i] + A[3*i]*r[3] + A[3*i+1]*r[4] + A[3*i+2]*r[5] - xc(i);
+          F[i] = d[i];
+        }
+      F[3] = d[0]*z[1]; F[4] = d[0]*z[2]; F[5] = d[1]*z[0]; F[6] = d[1]*z[2]; F[7] = d[2]*z[0]; F[8] = d[2]*z[1];
+      F[9] = d[0]*z[0] - d[1]*z[1]; F[10] = d[1]*z[1] - d[2]*z[2];
+    }
+
+    // W0 + [N, u] K [N, u]^T per cell, N evaluated from the element geometry
+    class GeomFreeLowRankCellMatrix : public BaseMatrix
+    {
+      shared_ptr<SparseMatrix<double>> w0;
+      shared_ptr<AffData> geo;
+      Table<int> cells, codes;
+      Array<Vec<3>> xc;
+      Array<Matrix<>> umat, kmat;
+    public:
+      GeomFreeLowRankCellMatrix (shared_ptr<SparseMatrix<double>> aw0, shared_ptr<AffData> ageo,
+                                 Table<int> && acells, Table<int> && acodes, Array<Vec<3>> && axc,
+                                 Array<Matrix<>> && aumat, Array<Matrix<>> && akmat)
+        : w0(aw0), geo(ageo), cells(std::move(acells)), codes(std::move(acodes)), xc(std::move(axc)),
+          umat(std::move(aumat)), kmat(std::move(akmat)) { }
+
+      bool IsComplex() const override { return false; }
+      int VHeight() const override { return w0->VHeight(); }
+      int VWidth() const override { return w0->VWidth(); }
+      AutoVector CreateRowVector () const override { return w0->CreateRowVector(); }
+      AutoVector CreateColVector () const override { return w0->CreateColVector(); }
+      VecFormat RowFormat () const override { return w0->RowFormat(); }
+      VecFormat ColFormat () const override { return w0->ColFormat(); }
+
+      void MultAdd (double s, const BaseVector & x, BaseVector & y) const override
+      {
+        static Timer t("GeomFreeLowRankCellMatrix::MultAdd"); RegionTimer reg(t);
+        w0->MultAdd (s, x, y);
+        auto fx = x.FV<double>();
+        auto fy = y.FV<double>();
+        ParallelFor (cells.Size(), [&] (size_t c)
+          {
+            FlatArray<int> J = cells[c];
+            int nc = J.Size();
+            if (nc == 0) return;
+            FlatArray<int> cd = codes[c];
+            const Matrix<> & u = umat[c];
+            int r = u.Width();
+            LocalHeap & lh = TLHeap(); HeapReset hr(lh);
+            FlatVector<> cc(NF+r, lh), dd(NF+r, lh);
+            const Vec<3> & xcc = xc[c];
+            cc = 0.0;
+            // dofs sorted by owner element: moments in reference coordinates, mapped once per run
+            for (int i = 0; i < nc; )
+              {
+                int t = cd[i] >> 8, j = i;
+                const double * Jm = &geo->aff[12*t];
+                const double * rt = &geo->ref[size_t(geo->cls[t])*geo->nd*6];
+                double m0[3] = { 0, 0, 0 }, M[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                for ( ; j < nc && (cd[j] >> 8) == t; j++)
+                  {
+                    const double * q = rt + (cd[j] & 255)*6;
+                    double xj = fx(J[j]);
+                    for (int a = 0; a < 3; a++)
+                      {
+                        double xt = xj*q[a];
+                        m0[a] += xt;
+                        for (int b = 0; b < 3; b++) M[3*a+b] += xt*q[3+b];
+                      }
+                    for (int k = 0; k < r; k++) cc(NF+k) += xj * u(j,k);
+                  }
+                double Jm0[3], JM[9], P[9], w[3];
+                for (int a = 0; a < 3; a++)
+                  {
+                    Jm0[a] = Jm[3*a]*m0[0] + Jm[3*a+1]*m0[1] + Jm[3*a+2]*m0[2];
+                    w[a] = Jm[9+a] - xcc(a);
+                    for (int b = 0; b < 3; b++)
+                      JM[3*a+b] = Jm[3*a]*M[b] + Jm[3*a+1]*M[3+b] + Jm[3*a+2]*M[6+b];
+                  }
+                for (int a = 0; a < 3; a++)
+                  for (int b = 0; b < 3; b++)
+                    P[3*a+b] = JM[3*a]*Jm[3*b] + JM[3*a+1]*Jm[3*b+1] + JM[3*a+2]*Jm[3*b+2] + Jm0[a]*w[b];
+                for (int a = 0; a < 3; a++) cc(a) += Jm0[a];
+                cc(3) += P[1]; cc(4) += P[2]; cc(5) += P[3]; cc(6) += P[5]; cc(7) += P[6]; cc(8) += P[7];
+                cc(9) += P[0] - P[4]; cc(10) += P[4] - P[8];
+                i = j;
+              }
+            dd = kmat[c] * cc;
+            double Ls[9] = { dd(9), dd(3), dd(4), dd(5), -dd(9)+dd(10), dd(6), dd(7), dd(8), -dd(10) };
+            for (int i = 0; i < nc; )
+              {
+                int t = cd[i] >> 8, j = i;
+                const double * Jm = &geo->aff[12*t];
+                const double * rt = &geo->ref[size_t(geo->cls[t])*geo->nd*6];
+                double v[3], g[3], LJ[9], G[9];
+                double w[3] = { Jm[9]-xcc(0), Jm[10]-xcc(1), Jm[11]-xcc(2) };
+                for (int a = 0; a < 3; a++) v[a] = dd(a) + Ls[3*a]*w[0] + Ls[3*a+1]*w[1] + Ls[3*a+2]*w[2];
+                for (int a = 0; a < 3; a++)
+                  {
+                    g[a] = Jm[a]*v[0] + Jm[3+a]*v[1] + Jm[6+a]*v[2];
+                    for (int b = 0; b < 3; b++)
+                      LJ[3*a+b] = Ls[3*a]*Jm[b] + Ls[3*a+1]*Jm[3+b] + Ls[3*a+2]*Jm[6+b];
+                  }
+                for (int a = 0; a < 3; a++)
+                  for (int b = 0; b < 3; b++)
+                    G[3*a+b] = Jm[a]*LJ[b] + Jm[3+a]*LJ[3+b] + Jm[6+a]*LJ[6+b];
+                for ( ; j < nc && (cd[j] >> 8) == t; j++)
+                  {
+                    const double * q = rt + (cd[j] & 255)*6;
+                    double a = 0;
+                    for (int k = 0; k < 3; k++)
+                      a += q[k] * (g[k] + G[3*k]*q[3] + G[3*k+1]*q[4] + G[3*k+2]*q[5]);
+                    for (int k = 0; k < r; k++) a += u(j,k) * dd(NF+k);
+                    fy(J[j]) += s * a;
+                  }
+                i = j;
+              }
+          }, TasksPerThread(4));
+      }
+      void MultTransAdd (double s, const BaseVector & x, BaseVector & y) const override
+      { MultAdd (s, x, y); }
+    };
+
     struct NodeBlock { int d[3]; Mat<3,3> mass; };
   }
 
 
   tuple<shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>, shared_ptr<BaseMatrix>>
   ConsistentMassesMaxwell3DRD (shared_ptr<HCurlDualCells> fesE, shared_ptr<HCurlPrimalCells> fesH,
-                               int iters, double tol, LocalHeap & lh)
+                               int iters, double tol, LocalHeap & lh, bool matfree)
   {
     static Timer timer("ConsistentMassesMaxwell3DRD"); RegionTimer reg(timer);
     static Timer tsetup("RD - setup"), tE("RD - E conditions"), tlsqrE("RD - E lsqr"),
@@ -624,6 +762,74 @@ namespace ngcomp
               }
           }
       });
+    // geometry-free nodal data of the E and H dofs
+    auto affE = make_shared<AffData>(), affH = make_shared<AffData>();
+    Array<int> ownCode(nE); ownCode = -1;
+    {
+      if (ndE > 256 || ndH > 256 || ne >= (size_t(1) << 22)) throw Exception ("ConsistentMassesMaxwell3DRD: matfree packing exceeded");
+      affE->nd = ndE; affH->nd = ndH;
+      for (auto a : { affE, affH })
+        {
+          a->aff.SetSize(12*ne); a->cls.SetSize(ne);
+          a->ref.SetSize ((maxcls+1)*a->nd*6); a->ref = 0.0;
+        }
+      for (size_t t = 0; t < ne; t++)
+        {
+          auto & g = geo[t];
+          for (auto a : { affE, affH })
+            {
+              for (int i = 0; i < 3; i++)
+                {
+                  for (int j = 0; j < 3; j++) a->aff[12*t+3*i+j] = g.V[j](i) - g.V[3](i);
+                  a->aff[12*t+9+i] = g.V[3](i);
+                }
+              a->cls[t] = g.cls;
+            }
+          for (int i = 0; i < ndE; i++)
+            if (ownCode[dE[t*ndE+i]] < 0) ownCode[dE[t*ndE+i]] = (t<<8) | i;
+        }
+      for (int c = 0; c <= maxcls; c++)
+        if (have[c])
+          {
+            auto & rd = refs[c];
+            for (int q = 0; q < rd.loc.Size(); q++)
+              {
+                Mat<3,3> ti = Inv (Trans(rd.vhat[q]));
+                for (int j = 0; j < 3; j++)
+                  {
+                    double * r = &affE->ref[(size_t(c)*ndE + rd.loc[q][j])*6];
+                    for (int k = 0; k < 3; k++) { r[k] = ti(j,k); r[3+k] = rd.xE[q](k); }
+                  }
+              }
+            TetGeo gI;
+            gI.jinv = Id<3>(); gI.det = 1; gI.sgn = 1;
+            HeapReset hr(lh);
+            FlatMatrix<> M0(ndH, ndH, lh), W0(ndH, ndH, lh), R1(ndH, 3, lh), X0(ndH, 3, lh), R2(ndH, 9, lh), Y2(ndH, 9, lh);
+            HLumped (rd, gI, M0, W0, lh);
+            R1 = 0.0; R2 = 0.0;
+            for (int q = 0; q < rd.sH.Size(); q++)
+              {
+                R1 += rd.wH[q] * rd.sH[q];
+                for (int a = 0; a < 3; a++)
+                  for (int b = 0; b < 3; b++)
+                    for (int r = 0; r < ndH; r++) R2(r, 3*a+b) += rd.wH[q] * rd.sH[q](r,b) * rd.xH[q](a);
+              }
+            X0 = W0 * R1; Y2 = W0 * R2;
+            for (int r = 0; r < ndH; r++)
+              {
+                double nn = 0;
+                for (int b = 0; b < 3; b++) nn += sqr(X0(r,b));
+                double * rf = &affH->ref[(size_t(c)*ndH + r)*6];
+                for (int b = 0; b < 3; b++) rf[b] = X0(r,b);
+                for (int a = 0; a < 3; a++)
+                  {
+                    double sm = 0;
+                    for (int b = 0; b < 3; b++) sm += Y2(r,3*a+b) * X0(r,b);
+                    rf[3+a] = sm/nn;
+                  }
+              }
+          }
+    }
     tsetup.Stop();
 
     // ---------------- dual cells, incidences
@@ -921,6 +1127,7 @@ namespace ngcomp
     tlow.Start();
     Array<Matrix<>> uW(nv), kW(nv), uM(nv), kM(nv);
     Array<char> good(nv); good = 0;
+    Array<Vec<3>> xcell(nv);
     auto applyBlocks = [&] (const Array<Matrix<>> & blocks, FlatArray<int> J, FlatMatrix<> X, FlatMatrix<> Y)
     {
       Y = 0.0;
@@ -953,6 +1160,7 @@ namespace ngcomp
             Vec<3> xc = 0.0;
             for (int j : J) xc += pos[j];
             xc *= 1.0/nc;
+            xcell[v] = xc;
             Center (xc, A);
             FlatMatrix<> Tl(nc, NF, hl);
             for (int j = 0; j < nc; j++)
@@ -964,6 +1172,7 @@ namespace ngcomp
           {
             FlatMatrix<> Z = Zb[bidx[v]];
             Center (vpts[v], A);
+            xcell[v] = vpts[v];
             FlatMatrix<> tc(nc, NF, hl), nA(nc, NF, hl);
             tc = 0.0;
             int ninc = 0;
@@ -1258,7 +1467,58 @@ namespace ngcomp
     for (size_t v = 0; v < nv; v++)
       if (!good[v]) { uW[v].SetSize(0,0); kW[v].SetSize(0,0); uM[v].SetSize(0,0); kM[v].SetSize(0,0); }
     shared_ptr<BaseMatrix> massE = make_shared<LowRankCellMatrix> (matM0E, std::move(cellsLR2), std::move(uM), std::move(kM));
-    shared_ptr<BaseMatrix> invE = make_shared<LowRankCellMatrix> (matW0E, std::move(cellsLR), std::move(uW), std::move(kW));
+    shared_ptr<BaseMatrix> invE;
+    if (!matfree)
+      invE = make_shared<LowRankCellMatrix> (matW0E, std::move(cellsLR), std::move(uW), std::move(kW));
+    else
+      {
+        // fold the field basis change B into K: [n,u] K [n,u]^T = [N,u] K' [N,u]^T, n = N B
+        Array<Matrix<>> uA(nv), kA(nv);
+        Array<Vec<3>> xA(nv);
+        // dofs of a cell sorted by owner element (cache reuse of the element data)
+        Array<Array<int>> perm(nv);
+        for (size_t v = 0; v < nv; v++)
+          if (good[v])
+            {
+              FlatArray<int> J = cells[v];
+              perm[v].SetSize (J.Size());
+              for (int i = 0; i < J.Size(); i++) perm[v][i] = i;
+              std::sort (perm[v].begin(), perm[v].end(), [&] (int a, int b) { return ownCode[J[a]] < ownCode[J[b]]; });
+            }
+        TableCreator<int> creatorCode(nv), creatorCell(nv);
+        for ( ; !creatorCode.Done(); creatorCode++, creatorCell++)
+          for (size_t v = 0; v < nv; v++)
+            if (good[v])
+              for (int i : perm[v]) { creatorCode.Add (v, ownCode[cells[v][i]]); creatorCell.Add (v, cells[v][i]); }
+        Table<int> codesE = creatorCode.MoveTable();
+        Table<int> cellsG = creatorCell.MoveTable();
+        for (size_t v = 0; v < nv; v++)
+          if (good[v])
+            {
+              int nc = cells[v].Size();
+              int mc = uW[v].Width()/2;
+              Matrix<> B(NF, mc);
+              B = 0.0;
+              if (bidx[v] >= 0) B = Zb[bidx[v]];
+              else for (int i = 0; i < NF; i++) B(i,i) = 1;
+              uA[v].SetSize (nc, mc);
+              for (int i = 0; i < nc; i++)
+                for (int k = 0; k < mc; k++) uA[v](i,k) = uW[v](perm[v][i],mc+k);
+              Matrix<> k11(mc, mc), k12(mc, mc);
+              for (int i = 0; i < mc; i++)
+                for (int k = 0; k < mc; k++) { k11(i,k) = kW[v](i,k); k12(i,k) = kW[v](i,mc+k); }
+              Matrix<> bk12 = B * k12, tmpk = B * k11, bk11 = tmpk * Trans(B);
+              kA[v].SetSize (NF+mc, NF+mc);
+              kA[v] = 0.0;
+              for (int i = 0; i < NF; i++)
+                for (int k = 0; k < NF; k++) kA[v](i,k) = bk11(i,k);
+              for (int i = 0; i < NF; i++)
+                for (int k = 0; k < mc; k++) { kA[v](i,NF+k) = bk12(i,k); kA[v](NF+k,i) = bk12(i,k); }
+              xA[v] = xcell[v];
+            }
+        invE = make_shared<GeomFreeLowRankCellMatrix> (matW0E, affE, std::move(cellsG), std::move(codesE),
+                                                       std::move(xA), std::move(uA), std::move(kA));
+      }
 
     // H
     TableCreator<int> creatorHt(ne);
@@ -1267,7 +1527,31 @@ namespace ngcomp
         for (int i = 0; i < ndH; i++) creatorHt.Add (t, dH[t*ndH+i]);
     Table<int> cellsH = creatorHt.MoveTable();
     Table<int> cellsH2(cellsH);
-    shared_ptr<BaseMatrix> invH = make_shared<LowRankCellMatrix> (matW0H, std::move(cellsH), std::move(uWH), std::move(kWH));
+    shared_ptr<BaseMatrix> invH;
+    if (!matfree)
+      invH = make_shared<LowRankCellMatrix> (matW0H, std::move(cellsH), std::move(uWH), std::move(kWH));
+    else
+      {
+        Array<Matrix<>> uA(ne), kA(ne);
+        Array<Vec<3>> xA(ne);
+        TableCreator<int> creatorCode(ne);
+        for ( ; !creatorCode.Done(); creatorCode++)
+          for (size_t t = 0; t < ne; t++)
+            for (int i = 0; i < ndH; i++) creatorCode.Add (t, (t<<8) | i);
+        Table<int> codesH = creatorCode.MoveTable();
+        for (size_t t = 0; t < ne; t++)
+          {
+            uA[t].SetSize (ndH, NF);
+            for (int i = 0; i < ndH; i++)
+              for (int k = 0; k < NF; k++) uA[t](i,k) = uWH[t](i,NF+k);
+            kA[t].SetSize (2*NF, 2*NF);
+            kA[t] = kWH[t];
+            xA[t] = 0.25 * (geo[t].V[0] + geo[t].V[1] + geo[t].V[2] + geo[t].V[3]);
+          }
+        Table<int> cellsG(cellsH);
+        invH = make_shared<GeomFreeLowRankCellMatrix> (matW0H, affH, std::move(cellsG), std::move(codesH),
+                                                       std::move(xA), std::move(uA), std::move(kA));
+      }
     shared_ptr<BaseMatrix> massH = make_shared<LowRankCellMatrix> (matM0H, std::move(cellsH2), std::move(uMH), std::move(kMH));
 
     size_t nbad = 0, nbnd = 0;
